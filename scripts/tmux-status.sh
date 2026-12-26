@@ -14,49 +14,79 @@
 # redraw just no longer forks anything.
 #
 # Run from .tmux.conf *after* the theme has built the status line:
-#   run -b '.../scripts/tmux-status.sh >/dev/null 2>&1'
+#   run -b 'exec .../scripts/tmux-status.sh'
 
-# one daemon per tmux server
-sock=${TMUX%%,*}
-sock=${sock##*/}
-PIDFILE="${TMUX_TMPDIR:-/tmp}/tmux-status-$(id -u)-${sock:-default}.pid"
+# A config reload also re-reads the theme. Attaching another client should
+# only start a missing worker. Keep both operations local to this server.
+if [ -z "$TMUX" ]; then
+  TMUX=$(tmux display-message -p '#{socket_path},#{pid},0') || exit 1
+  export TMUX
+fi
+socket=${TMUX%%,*}
+server=${TMUX#*,}
+server=${server%%,*}
+case $server in ''|*[!0-9]*) exit 1 ;; esac
+
+umask 077
+state="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-status"
+mkdir -p "$state" || exit 1
+base="$state/${socket//\//_}.$server"
 OPT_PREFIX="@_status_seg"
 CMD_PREFIX="@_status_cmd"
 
-############################################################################
-# single instance
-############################################################################
-SELF=${BASH_SOURCE[0]##*/}
+# The supervisor holds a per-server lock. Closing fd 9 in the worker keeps
+# slow plugins from holding the lock if the supervisor dies. macOS ships
+# Perl (also required by rainbarf), but no flock(1).
+if [ "$1" != --worker ]; then
+  [ "$1" = --ensure ] || : >"$base.reload"
+  exec 9>>"$base.lock" || exit 1
+  perl -MFcntl=:flock -e '
+    open my $lock, ">&=9" or die "status lock: $!";
+    flock($lock, LOCK_EX | LOCK_NB) or exit($!{EWOULDBLOCK} ? 75 : 1);
+  ' || { [ "$?" = 75 ] && exit 0; exit 1; }
+  trap 'rm -f "$base.pid" "$base.reload"' EXIT
+  while kill -0 "$server" 2>/dev/null; do
+    rm -f "$base.reload"
+    "$0" --worker "$$" 9>&- &
+    worker=$!
+    echo "$worker" >"$base.pid"
+    wait "$worker" 2>/dev/null
+    result=$?
+    kill -0 "$server" 2>/dev/null || break
+    [ ! -f "$base.reload" ] || continue
+    [ "$result" -ne 0 ] || break
+    sleep 2
+  done
+  kill -0 "$server" 2>/dev/null || rm -f "$base.lock"
+  exit 0
+fi
 
-# Never signal a pid we have not positively identified as a predecessor of this
-# script: a stale pidfile whose pid has been recycled would otherwise take an
-# unrelated process down with it -- including, potentially, the tmux server.
-is_predecessor() {
-  local pid=$1
-  case $pid in
-    "" | *[!0-9]*) return 1 ;;
-    "$$") return 1 ;;
-  esac
-  ps -o command= -p "$pid" 2>/dev/null | grep -q -- "$SELF"
+supervisor=$2
+# Bound both client requests and plugins (e.g. a stalled IP lookup) where
+# timeout is available. Homebrew coreutils also installs it as gtimeout.
+limit=()
+if timeout_cmd=$(command -v timeout || command -v gtimeout); then
+  limit=("$timeout_cmd" -k 1 5)
+fi
+
+# Bash's kill -0 succeeds if ANY target is alive. Check the two separately
+# so an orphan cannot keep publishing alongside a replacement worker.
+running() {
+  [ ! -f "$base.reload" ] && kill -0 "$server" 2>/dev/null && kill -0 "$supervisor" 2>/dev/null
 }
 
-if [ -r "$PIDFILE" ]; then
-  old=$(cat "$PIDFILE" 2>/dev/null)
-  if is_predecessor "$old"; then
-    kill "$old" 2>/dev/null
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-      kill -0 "$old" 2>/dev/null || break
-      sleep 0.05
-    done
-    # still alive and still ours: escalate rather than run two daemons
-    if kill -0 "$old" 2>/dev/null && is_predecessor "$old"; then
-      kill -9 "$old" 2>/dev/null
-    fi
-  fi
-fi
-echo "$$" >"$PIDFILE"
-# only drop the pidfile if it is still ours -- a successor may have claimed it
-trap '[ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"' EXIT
+# Only use for idempotent operations. Retry the exact same batch, including
+# values that may never change again, until tmux accepts it or we shut down.
+tmux_retry() {
+  local delay=1
+  while running; do
+    "${limit[@]}" tmux "$@" 2>/dev/null && return 0
+    running || break
+    sleep "$delay"
+    if [ "$delay" -lt 8 ]; then delay=$((delay * 2)); fi
+  done
+  return 1
+}
 
 ############################################################################
 # refresh policy
@@ -66,7 +96,8 @@ trap '[ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"' EXIT
 # A command matching no rule keeps being evaluated every second, as before.
 default_interval=1
 overrides=()
-IFS=' ' read -r -a overrides <<<"$(tmux show-option -gqv @status-refresh-overrides)"
+refresh=$(tmux_retry show-option -gqv @status-refresh-overrides) || exit 1
+IFS=' ' read -r -a overrides <<<"$refresh"
 
 interval_for() {
   local cmd=$1 rule pattern seconds
@@ -103,7 +134,7 @@ seg_index() {
 # set CONVERTED to $1 with every #(cmd) replaced by #{@_status_segN}, growing
 # cmds along the way -- again a global, so the appends survive
 convert() {
-  local in=$1 out= i=0 n=${#1} j depth cmd ch
+  local in=$1 out='' i=0 n=${#1} j depth cmd ch
   while [ "$i" -lt "$n" ]; do
     if [ "${in:i:2}" = '#(' ]; then
       j=$((i + 2)); depth=1; cmd=
@@ -133,8 +164,10 @@ convert() {
   CONVERTED=$out
 }
 
-convert "$(tmux show-option -gqv status-left)";  new_left=$CONVERTED
-convert "$(tmux show-option -gqv status-right)"; new_right=$CONVERTED
+left=$(tmux_retry show-option -gqv status-left) || exit 1
+right=$(tmux_retry show-option -gqv status-right) || exit 1
+convert "$left"; new_left=$CONVERTED
+convert "$right"; new_right=$CONVERTED
 converted=${#cmds[@]}
 
 if [ "$converted" -eq 0 ]; then
@@ -142,9 +175,9 @@ if [ "$converted" -eq 0 ]; then
   # happened since -- recover the command list from the stashed options
   i=0
   while :; do
-    cmd=$(tmux show-option -gqv "${CMD_PREFIX}${i}")
+    cmd=$(tmux_retry show-option -gqv "${CMD_PREFIX}${i}") || exit 1
     [ -n "$cmd" ] || break
-    cmds[$i]=$cmd
+    cmds[i]=$cmd
     i=$((i + 1))
   done
 fi
@@ -154,42 +187,57 @@ fi
 ############################################################################
 # prime every segment, then swap the status line over in one atomic command
 ############################################################################
+read_segment() {
+  local index=$1
+  failed[index]=1
+  value=$("${limit[@]}" bash -c "${cmds[index]}" 2>/dev/null) || return 1
+  value=${value##*$'\n'}  # tmux only shows a job's last line
+  # The Dracula wrapper echoes the label even if rainbarf itself failed.
+  if [[ ${cmds[index]} == */rainbarf.sh && ! $value =~ [^[:space:]] ]]; then
+    return 1
+  fi
+  failed[index]=''
+}
+
 intervals=()
 values=()
+failed=()
 apply=()
 for i in "${!cmds[@]}"; do
-  intervals[$i]=$(interval_for "${cmds[i]}")
-  # command substitution already forks a subshell, so eval cannot leak state
-  value=$(eval "${cmds[i]}" 2>/dev/null)
-  values[$i]=${value##*$'\n'}   # tmux only ever shows a job's last line
+  intervals[i]=$(interval_for "${cmds[i]}")
+  if ! read_segment "$i"; then
+    value=$(tmux_retry show-option -gqv "${OPT_PREFIX}${i}") || exit 1
+  fi
+  values[i]=$value
   [ "${#apply[@]}" -gt 0 ] && apply[${#apply[@]}]=';'
-  apply[${#apply[@]}]=set; apply[${#apply[@]}]=-g
+  apply[${#apply[@]}]='set'; apply[${#apply[@]}]=-g
   apply[${#apply[@]}]="${OPT_PREFIX}${i}"; apply[${#apply[@]}]="${values[i]}"
   if [ "$converted" -gt 0 ]; then
     apply[${#apply[@]}]=';'
-    apply[${#apply[@]}]=set; apply[${#apply[@]}]=-g
+    apply[${#apply[@]}]='set'; apply[${#apply[@]}]=-g
     apply[${#apply[@]}]="${CMD_PREFIX}${i}"; apply[${#apply[@]}]="${cmds[i]}"
   fi
 done
 
 if [ "$converted" -gt 0 ]; then
   apply[${#apply[@]}]=';'
-  apply[${#apply[@]}]=set; apply[${#apply[@]}]=-g
+  apply[${#apply[@]}]='set'; apply[${#apply[@]}]=-g
   apply[${#apply[@]}]=status-left; apply[${#apply[@]}]="$new_left"
   apply[${#apply[@]}]=';'
-  apply[${#apply[@]}]=set; apply[${#apply[@]}]=-g
+  apply[${#apply[@]}]='set'; apply[${#apply[@]}]=-g
   apply[${#apply[@]}]=status-right; apply[${#apply[@]}]="$new_right"
 fi
-tmux "${apply[@]}" 2>/dev/null || exit 1
+tmux_retry "${apply[@]}" || exit 1
 
 # A previous run may have left options behind for segments that no longer
 # exist -- drop them, or the recovery path above would resurrect phantom
 # segments and keep evaluating their commands forever.
 if [ "$converted" -gt 0 ]; then
   i=${#cmds[@]}
-  while [ -n "$(tmux show-option -gqv "${CMD_PREFIX}${i}")" ]; do
-    tmux set -gu "${CMD_PREFIX}${i}" 2>/dev/null
-    tmux set -gu "${OPT_PREFIX}${i}" 2>/dev/null
+  while :; do
+    stale=$(tmux_retry show-option -gqv "${CMD_PREFIX}${i}") || exit 1
+    [ -n "$stale" ] || break
+    tmux_retry set -gu "${CMD_PREFIX}${i}" ';' set -gu "${OPT_PREFIX}${i}" || exit 1
     i=$((i + 1))
   done
 fi
@@ -198,28 +246,27 @@ fi
 # update loop
 ############################################################################
 tick=1
-while :; do
+while running; do
   sleep 1
+  running || break
   batch=()
   for i in "${!cmds[@]}"; do
-    [ "${intervals[i]}" -eq 0 ] && continue
-    [ $((tick % intervals[i])) -eq 0 ] || continue
+    if [ -z "${failed[i]}" ]; then
+      [ "${intervals[i]}" -eq 0 ] && continue
+      [ $((tick % intervals[i])) -eq 0 ] || continue
+    fi
 
-    value=$(eval "${cmds[i]}" 2>/dev/null)
-    value=${value##*$'\n'}
-
+    read_segment "$i" || continue
     if [ "$value" != "${values[i]}" ]; then
-      values[$i]=$value
+      values[i]=$value
       [ "${#batch[@]}" -gt 0 ] && batch[${#batch[@]}]=';'
-      batch[${#batch[@]}]=set; batch[${#batch[@]}]=-g
+      batch[${#batch[@]}]='set'; batch[${#batch[@]}]=-g
       batch[${#batch[@]}]="${OPT_PREFIX}${i}"; batch[${#batch[@]}]="$value"
     fi
   done
 
   if [ "${#batch[@]}" -gt 0 ]; then
-    tmux "${batch[@]}" 2>/dev/null || exit 0
-  elif [ $((tick % 5)) -eq 0 ]; then
-    tmux has-session >/dev/null 2>&1 || exit 0
+    tmux_retry "${batch[@]}" || break
   fi
 
   tick=$((tick + 1))
