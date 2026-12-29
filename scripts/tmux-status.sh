@@ -78,7 +78,7 @@ IFS=' ' read -r -a overrides <<<"$refresh"
 
 interval_for() {
   local cmd=$1 rule pattern seconds
-  for rule in ${overrides[@]+"${overrides[@]}"}; do
+  for rule in "${overrides[@]}"; do
     pattern=${rule%=*}
     seconds=${rule##*=}
     [ -n "$pattern" ] || continue
@@ -99,7 +99,7 @@ cmds=()
 # set SEG_IDX to the index of $1 in cmds, adding it when new
 seg_index() {
   local cmd=$1 i
-  for i in ${cmds[@]+"${!cmds[@]}"}; do
+  for i in "${!cmds[@]}"; do
     if [ "${cmds[i]}" = "$cmd" ]; then SEG_IDX=$i; return; fi
   done
   cmds[${#cmds[@]}]=$cmd
@@ -182,24 +182,12 @@ for i in "${!cmds[@]}"; do
     value=$(tmux_retry show-option -gqv "${OPT_PREFIX}${i}") || exit 1
   fi
   values[i]=$value
-  [ "${#apply[@]}" -gt 0 ] && apply[${#apply[@]}]=';'
-  apply[${#apply[@]}]='set'; apply[${#apply[@]}]=-g
-  apply[${#apply[@]}]="${OPT_PREFIX}${i}"; apply[${#apply[@]}]="${values[i]}"
-  if [ "$converted" -gt 0 ]; then
-    apply[${#apply[@]}]=';'
-    apply[${#apply[@]}]='set'; apply[${#apply[@]}]=-g
-    apply[${#apply[@]}]="${CMD_PREFIX}${i}"; apply[${#apply[@]}]="${cmds[i]}"
-  fi
+  apply+=(set -g "${OPT_PREFIX}${i}" "$value" ';')
+  [ "$converted" -eq 0 ] || apply+=(set -g "${CMD_PREFIX}${i}" "${cmds[i]}" ';')
 done
 
-if [ "$converted" -gt 0 ]; then
-  apply[${#apply[@]}]=';'
-  apply[${#apply[@]}]='set'; apply[${#apply[@]}]=-g
-  apply[${#apply[@]}]=status-left; apply[${#apply[@]}]="$new_left"
-  apply[${#apply[@]}]=';'
-  apply[${#apply[@]}]='set'; apply[${#apply[@]}]=-g
-  apply[${#apply[@]}]=status-right; apply[${#apply[@]}]="$new_right"
-fi
+[ "$converted" -eq 0 ] ||
+  apply+=(set -g status-left "$new_left" ';' set -g status-right "$new_right" ';')
 tmux_retry "${apply[@]}" || exit 1
 
 # drop options left over from segments that no longer exist
@@ -230,9 +218,7 @@ while running; do
     read_segment "$i" || continue
     if [ "$value" != "${values[i]}" ]; then
       values[i]=$value
-      [ "${#batch[@]}" -gt 0 ] && batch[${#batch[@]}]=';'
-      batch[${#batch[@]}]='set'; batch[${#batch[@]}]=-g
-      batch[${#batch[@]}]="${OPT_PREFIX}${i}"; batch[${#batch[@]}]="$value"
+      batch+=(set -g "${OPT_PREFIX}${i}" "$value" ';')
     fi
   done
 
