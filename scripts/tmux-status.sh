@@ -1,23 +1,7 @@
 #!/usr/bin/env bash
-#
-# tmux status line accelerator.
-#
-# tmux forks its single-threaded server for every distinct #(shell-command) in
-# the status line, once per status-interval. Each fork stalls the server for
-# ~12ms no matter how cheap the command is, so the handful of jobs a themed
-# status line installs freezes tmux for ~60-90ms every tick -- which is felt as
-# input stutter while typing.
-#
-# This rewrites status-left / status-right so every #(cmd) becomes a #{@...}
-# user option, then keeps those options fresh from this one long-lived process.
-# status-interval is untouched: the bar still redraws at the same rate, the
-# redraw just no longer forks anything.
-#
-# Run from .tmux.conf *after* the theme has built the status line:
-#   run -b 'exec .../scripts/tmux-status.sh'
+# refresh status line commands in the background so redraws never fork
 
-# A config reload also re-reads the theme. Attaching another client should
-# only start a missing worker. Keep both operations local to this server.
+# find the server when TMUX is unset
 if [ -z "$TMUX" ]; then
   TMUX=$(tmux display-message -p '#{socket_path},#{pid},0') || exit 1
   export TMUX
@@ -34,9 +18,7 @@ base="$state/${socket//\//_}.$server"
 OPT_PREFIX="@_status_seg"
 CMD_PREFIX="@_status_cmd"
 
-# The supervisor holds a per-server lock. Closing fd 9 in the worker keeps
-# slow plugins from holding the lock if the supervisor dies. macOS ships
-# Perl (also required by rainbarf), but no flock(1).
+# one supervisor per server; perl because macOS has no flock(1)
 if [ "$1" != --worker ]; then
   [ "$1" = --ensure ] || : >"$base.reload"
   exec 9>>"$base.lock" || exit 1
@@ -62,21 +44,18 @@ if [ "$1" != --worker ]; then
 fi
 
 supervisor=$2
-# Bound both client requests and plugins (e.g. a stalled IP lookup) where
-# timeout is available. Homebrew coreutils also installs it as gtimeout.
+# limit each command to 5s where timeout is available
 limit=()
 if timeout_cmd=$(command -v timeout || command -v gtimeout); then
   limit=("$timeout_cmd" -k 1 5)
 fi
 
-# Bash's kill -0 succeeds if ANY target is alive. Check the two separately
-# so an orphan cannot keep publishing alongside a replacement worker.
+# check separately: kill -0 succeeds if any one pid is alive
 running() {
   [ ! -f "$base.reload" ] && kill -0 "$server" 2>/dev/null && kill -0 "$supervisor" 2>/dev/null
 }
 
-# Only use for idempotent operations. Retry the exact same batch, including
-# values that may never change again, until tmux accepts it or we shut down.
+# retry until tmux accepts it; idempotent commands only
 tmux_retry() {
   local delay=1
   while running; do
@@ -91,9 +70,7 @@ tmux_retry() {
 ############################################################################
 # refresh policy
 ############################################################################
-# @status-refresh-overrides: space separated "<command substring>=<seconds>".
-# First match wins. 0 means "evaluate once at startup", for static values.
-# A command matching no rule keeps being evaluated every second, as before.
+# "<command substring>=<seconds>", 0 = once, first match wins
 default_interval=1
 overrides=()
 refresh=$(tmux_retry show-option -gqv @status-refresh-overrides) || exit 1
@@ -119,9 +96,7 @@ interval_for() {
 ############################################################################
 cmds=()
 
-# set SEG_IDX to the index of $1 in cmds, appending it when new -- mirrors
-# tmux, which shares a single job between identical #() commands.
-# Sets a global instead of printing: a $(...) subshell could not grow cmds.
+# set SEG_IDX to the index of $1 in cmds, adding it when new
 seg_index() {
   local cmd=$1 i
   for i in ${cmds[@]+"${!cmds[@]}"}; do
@@ -131,8 +106,7 @@ seg_index() {
   SEG_IDX=$((${#cmds[@]} - 1))
 }
 
-# set CONVERTED to $1 with every #(cmd) replaced by #{@_status_segN}, growing
-# cmds along the way -- again a global, so the appends survive
+# set CONVERTED to $1 with each #(cmd) replaced by its option
 convert() {
   local in=$1 out='' i=0 n=${#1} j depth cmd ch
   while [ "$i" -lt "$n" ]; do
@@ -171,8 +145,7 @@ convert "$right"; new_right=$CONVERTED
 converted=${#cmds[@]}
 
 if [ "$converted" -eq 0 ]; then
-  # status line was already converted by an earlier run and no config reload
-  # happened since -- recover the command list from the stashed options
+  # already converted by an earlier run: read the commands back
   i=0
   while :; do
     cmd=$(tmux_retry show-option -gqv "${CMD_PREFIX}${i}") || exit 1
@@ -229,9 +202,7 @@ if [ "$converted" -gt 0 ]; then
 fi
 tmux_retry "${apply[@]}" || exit 1
 
-# A previous run may have left options behind for segments that no longer
-# exist -- drop them, or the recovery path above would resurrect phantom
-# segments and keep evaluating their commands forever.
+# drop options left over from segments that no longer exist
 if [ "$converted" -gt 0 ]; then
   i=${#cmds[@]}
   while :; do

@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-#
-# Print this machine's Nerd Font OS glyph.
-#
-# The glyph is read out of the [os.symbols] table in the starship config, so the
-# tmux status bar and the shell prompt cannot drift apart -- edit starship.toml
-# and both follow. Prints nothing (exit 0) when the OS or the table entry cannot
-# be resolved, which just leaves the status bar without an icon.
+# print this machine's OS glyph from the starship config
 
 self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
